@@ -1,96 +1,85 @@
 # %%
+import matplotlib.pyplot as plt
 import torch
 from torch.utils.data import DataLoader
 from tqdm import tqdm
 
-from datacleaner import EBWFDataset
 from modelo import EBWFNet
+from sharded_tore_dataset import ShardedTOREDataset
+%matplotlib qt
 
 # %%
-device = "cuda" if torch.cuda.is_available() else "cpu"
-print("Device:", device)
+device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
 
-data_root = "Data_DISTRIBUTE"
+print("CUDA:", torch.cuda.is_available())
+if torch.cuda.is_available():
+    print("GPU:", torch.cuda.get_device_name(0))
 
-# all_ids = [
-#     1,
-#     2,
-#     3,
-#     4,
-#     5,
-#     6,
-#     7,
-#     8,
-#     10,
-#     11,
-#     13,
-#     14,
-#     15,
-#     16,
-#     17,
-#     19,
-#     22,
-#     24,
-#     25,
-#     26,
-#     27,
-#     28,
-#     29,
-#     30,
-#     31,
-#     32,
-#     33,
-#     34,
-#     35,
-# ]
+train_ds = ShardedTOREDataset(
+    "TORE_Shards/manifest.json",
+    split="train",
+    shuffle=True,
+)
 
-all_ids = [1]
-# valid_ids = [4, 17, 35]
-valid_ids = [4]
-train_ids = [x for x in all_ids if x not in valid_ids]
-
-train_ds = EBWFDataset(data_root, train_ids)
-valid_ds = EBWFDataset(data_root, valid_ids)
+valid_ds = ShardedTOREDataset(
+    "TORE_Shards/manifest.json",
+    split="valid",
+    shuffle=False,
+)
 
 train_loader = DataLoader(
     train_ds,
-    batch_size=64,
-    shuffle=True,
-    num_workers=0,
+    batch_size=256,
+    num_workers=4,
     pin_memory=True,
+    persistent_workers=True,
 )
 
 valid_loader = DataLoader(
     valid_ds,
-    batch_size=64,
-    shuffle=False,
-    num_workers=0,
+    batch_size=256,
+    num_workers=4,
     pin_memory=True,
+    persistent_workers=True,
 )
 
 model = EBWFNet().to(device)
 
 optimizer = torch.optim.Adam(
     model.parameters(),
-    lr=5e-3,
-    weight_decay=1e-4,
+    # lr=5e-3,
+    # weight_decay=1e-4,
 )
+# optimizer = torch.optim.SGD(
+    # model.parameters(),
+    # lr=1e-2,
+    # momentum=0.9,
+    # weight_decay=1e-4,
+# )
 
+# scheduler = torch.optim.lr_scheduler.StepLR(
+    # optimizer,
+    # step_size=15,
+    # gamma=0.25,
+# )
 loss_fn = torch.nn.MSELoss()
 
-epochs = 3
-
-# %%
-for epoch in range(1, epochs + 1):
+epochs = 20
+history = {
+    "epoch": [],
+    "train_loss": [],
+    "valid_loss": [],
+        }
+for epoch in range(epochs):
     model.train()
     train_loss = 0.0
+    seen = 0
 
-    pbar = tqdm(train_loader, desc=f"Epoch {epoch} train")
-    for x, y in pbar:
-        x = x.to(device, dtype=torch.float32)
-        y = y.to(device, dtype=torch.float32)
+    for x, y in tqdm(train_loader, desc=f"Epoch {epoch} train"):
+        x = x.to(device, non_blocking=True)
+        y = y.to(device, non_blocking=True) + 25
 
-        optimizer.zero_grad()
+        optimizer.zero_grad(set_to_none=True)
 
         pred = model(x)
         loss = loss_fn(pred, y)
@@ -98,29 +87,33 @@ for epoch in range(1, epochs + 1):
         loss.backward()
         optimizer.step()
 
-        train_loss += loss.item() * x.size(0)
-        pbar.set_postfix(loss=loss.item())
+        bs = x.shape[0]
+        train_loss += loss.item() * bs
+        seen += bs
 
-    train_loss /= len(train_ds)
-
+    train_loss /= seen
     model.eval()
     valid_loss = 0.0
+    seen = 0
 
-    # %%
     with torch.no_grad():
         for x, y in tqdm(valid_loader, desc=f"Epoch {epoch} valid"):
-            x = x.to(device, dtype=torch.float32)
-            y = y.to(device, dtype=torch.float32)
+            x = x.to(device, non_blocking=True)
+            y = y.to(device, non_blocking=True) + 25
 
             pred = model(x)
             loss = loss_fn(pred, y)
 
-            valid_loss += loss.item() * x.size(0)
+            bs = x.shape[0]
+            valid_loss += loss.item() * bs
+            seen += bs
 
-    valid_loss /= len(valid_ds)
-
+    valid_loss /= seen
+    history["epoch"].append(epoch)
+    history["train_loss"].append(train_loss)
+    history["valid_loss"].append(valid_loss)
     print(f"Epoch {epoch}: train={train_loss:.6f}, valid={valid_loss:.6f}")
-
+    # scheduler.step()
     torch.save(
         {
             "epoch": epoch,
@@ -128,6 +121,19 @@ for epoch in range(1, epochs + 1):
             "optimizer": optimizer.state_dict(),
             "train_loss": train_loss,
             "valid_loss": valid_loss,
+            # "scheduler": scheduler.state_dict(),
         },
         f"ebwfnet_epoch_{epoch}.pt",
     )
+# %%
+%matplotlib qt
+plt.figure(figsize=(8, 5))
+plt.plot(history["epoch"], history["train_loss"], marker="o", label="Train Loss")
+plt.plot(history["epoch"], history["valid_loss"], marker="o", label="Validation Loss")
+plt.xlabel("Epoch")
+plt.ylabel("Loss")
+plt.title("Adam Training / Validation Loss")
+plt.grid(True)
+plt.legend()
+plt.tight_layout()
+# plt.savefig("loss_curve.png", dpi=200)
