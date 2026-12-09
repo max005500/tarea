@@ -198,14 +198,15 @@ def plot_history(history, output):
 def run_epoch(model, loader, device, optimizer=None, baseline=0., description=""):
     model.train(optimizer is not None)
     count = empty_count = 0
-    target_sum = target_sq = pred_sum = pred_sq = cross = sq = absolute = base_sq = 0.
+    metric_sums = torch.zeros(8, dtype=torch.float64, device=device)
     with torch.set_grad_enabled(optimizer is not None):
         batches = (loader.dataset.batch_count(loader.num_workers, loader.batch_size)
                    if isinstance(loader.dataset, FluxShards) else len(loader))
         for events, lengths, labels, empty in tqdm(loader, desc=description, total=batches,
                                                    unit="batch", mininterval=5):
-            labels = labels.to(device)
-            predictions = model(events.to(device), lengths).squeeze(-1)
+            labels = labels.to(device, non_blocking=device.type == "cuda")
+            predictions = model(events.to(device, non_blocking=device.type == "cuda"),
+                                lengths).squeeze(-1)
             error = predictions - labels
             loss = error.square().mean()
             if not torch.isfinite(loss):
@@ -218,16 +219,15 @@ def run_epoch(model, loader, device, optimizer=None, baseline=0., description=""
             y, p = labels.detach().double(), predictions.detach().double()
             count += len(labels)
             empty_count += int(empty.sum())
-            target_sum += y.sum().item()
-            target_sq += y.square().sum().item()
-            pred_sum += p.sum().item()
-            pred_sq += p.square().sum().item()
-            cross += (y * p).sum().item()
-            sq += (y - p).square().sum().item()
-            absolute += (y - p).abs().sum().item()
-            base_sq += (y - baseline).square().sum().item()
+            metric_sums += torch.stack((
+                y.sum(), y.square().sum(), p.sum(), p.square().sum(),
+                (y * p).sum(), (y - p).square().sum(), (y - p).abs().sum(),
+                (y - baseline).square().sum(),
+            ))
     if not count:
         raise ValueError("El split no contiene muestras.")
+    (target_sum, target_sq, pred_sum, pred_sq, cross, sq, absolute,
+     base_sq) = metric_sums.cpu().tolist()
     y_mean, p_mean = target_sum / count, pred_sum / count
     y_var = max(target_sq / count - y_mean ** 2, 0.)
     p_var = max(pred_sq / count - p_mean ** 2, 0.)
@@ -279,7 +279,8 @@ def main():
     torch.manual_seed(args.seed)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     loaders = {split: DataLoader(datasets[split], batch_size=args.batch_size, collate_fn=collate_flux,
-                                 num_workers=args.num_workers, pin_memory=device.type == "cuda")
+                                 num_workers=args.num_workers, pin_memory=device.type == "cuda",
+                                 persistent_workers=args.num_workers > 0)
                for split in ("train", "valid", "test")}
     counts = {split: len(loader.dataset) for split, loader in loaders.items()}
     if any(count == 0 for count in counts.values()):
