@@ -1,0 +1,29 @@
+# Python caches & packaging
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+build/
+dist/
+
+# Large datasets & raw recordings
+data/processed/
+data/raw/*.raw
+
+# Training runs, checkpoints & generated outputs
+experiments/runs/
+outputs/
+legacy/ebwfnet/runs/
+
+# Portable binaries / archives
+*.zip
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+rust/flux-burn/target/

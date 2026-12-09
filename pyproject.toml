@@ -1,0 +1,43 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "shebrnn"
+version = "0.1.0"
+description = "Shack-Hartmann Event-Based Recurrent Neural Network (SHEBRNN) for wavefront centroid estimation."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "numpy",
+    "scipy",
+    "torch",
+    "matplotlib",
+    "tqdm",
+]
+
+[project.optional-dependencies]
+gui = ["PySide6"]
+denoise = ["tonic>=1.7,<2"]
+
+[project.scripts]
+shebrnn-preprocess = "shebrnn.application.preprocessing.precompute_shards:main"
+shebrnn-prepare-subwindows = "shebrnn.application.preprocessing.prepare_subwindows:main"
+shebrnn-split-test = "shebrnn.application.preprocessing.split_test_shards:main"
+shebrnn-train = "shebrnn.application.training.train:main"
+shebrnn-evaluate = "shebrnn.application.evaluation.evaluate_shards:main"
+shebrnn-compare-subwindows = "shebrnn.application.evaluation.compare_subwindows:main"
+shebrnn-compare-ar-windows = "shebrnn.application.evaluation.compare_ar_windows:main"
+shebrnn-compare-ar-balance = "shebrnn.application.evaluation.compare_ar_balance:main"
+shebrnn-compare-ar-robust = "shebrnn.application.evaluation.compare_ar_robust:main"
+shebrnn-compare-ar-error = "shebrnn.application.evaluation.compare_ar_error:main"
+shebrnn-dashboard = "shebrnn.presentation.dashboard_gru_ar:main"
+shebrnn-plot-mat = "shebrnn.presentation.plot_mat:main"
+shebrnn-plot-shards = "shebrnn.presentation.plot_shards:main"
+shebrnn-plot-100ms = "shebrnn.presentation.plot_100ms_gru_ar:main"
+shebrnn-plot-labels = "shebrnn.presentation.plot_multiple_labels:main"
+shebrnn-plot-drop = "shebrnn.presentation.plot_subwindow_drop:main"
+shebrnn-inspect-pt = "shebrnn.presentation.inspect_pt:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
