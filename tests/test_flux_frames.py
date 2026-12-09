@@ -61,6 +61,54 @@ def block():
     }
 
 
+def test_variance_penalty_encourages_spread_and_handles_small_batches():
+    labels = torch.tensor([-1., 1.])
+    predictions = torch.tensor([-.5, .5], requires_grad=True)
+    mse, penalty = train_flux_frames.training_loss(predictions, labels, 0.)
+    assert mse.item() == pytest.approx(.25) and penalty.item() == 0
+    objective, penalty = train_flux_frames.training_loss(predictions, labels, .5)
+    assert penalty.item() == pytest.approx(.75 ** 2)
+    assert objective.item() == pytest.approx(.25 + .5 * .75 ** 2)
+    objective.backward()
+    assert predictions.grad[0] > 0 and predictions.grad[1] < 0
+    singleton = torch.tensor([.2], requires_grad=True)
+    loss, penalty = train_flux_frames.training_loss(singleton, torch.tensor([1.]), .5)
+    loss.backward()
+    assert penalty.item() == 0 and torch.isfinite(singleton.grad).all()
+
+
+def test_selection_score_accounts_for_validation_variance(tmp_path, monkeypatch):
+    data_path = tmp_path / "block.npz"
+    np.savez(data_path, **block())
+    sources = [(data_path, split, "a.raw", "original") for split in ("train", "valid", "test")]
+    monkeypatch.setattr(train_flux_frames, "sources_from_manifests", lambda *args: (sources, 2227))
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    monkeypatch.setattr(train_flux_frames, "plot_history", lambda *args: None)
+    validation = iter([{"mse": .1, "prediction_variance": 0., "target_variance": 1.},
+                       {"mse": .2, "prediction_variance": 1., "target_variance": 1.}])
+    weights = []
+
+    def epoch(model, loader, device, optimizer=None, **kwargs):
+        if optimizer is not None:
+            weights.append(kwargs["variance_weight"])
+            return {"mse": 0., "target_mean": 0.}
+        if loader.dataset.sources[0][1] == "valid":
+            return next(validation)
+        return {"mse": 999.}
+
+    monkeypatch.setattr(train_flux_frames, "run_epoch", epoch)
+    out = tmp_path / "run"
+    monkeypatch.setattr(sys, "argv", ["train_flux_frames", "--manifests", "unused.json",
+                                     "--heldout", "b.raw", "--out-root", str(out),
+                                     "--epochs", "2", "--variance-weight", ".5"])
+    train_flux_frames.main()
+    history = json.loads((out / "history.json").read_text())
+    assert [e["selection_score"] for e in history] == pytest.approx([.6, .2])
+    assert weights == [.5, .5]
+    assert json.loads((out / "test.json").read_text())["epoch"] == 2
+    assert json.loads((out / "config.json").read_text())["variance_weight"] == .5
+
+
 def test_scheduler_uses_validation_and_applies_reduced_rate_next_epoch(tmp_path, monkeypatch):
     data_path = tmp_path / "block.npz"
     np.savez(data_path, **block())
@@ -160,13 +208,19 @@ def test_flux_train_reserves_recording_and_predicts_signed_values(tmp_path):
     kfold = tmp_path / "kfold"
     subprocess.run([sys.executable, str(ROOT / "scripts/kfold_flux_frames.py"),
                     "--manifests", *(str(path) for path in manifests), "--out-root", str(kfold),
-                    "--epochs", "1", "--batch-size", "3", "--samples-per-block", "0"],
+                    "--epochs", "1", "--batch-size", "3", "--samples-per-block", "0",
+                    "--variance-weight", ".5"],
                    env=env, check=True, capture_output=True, text=True)
     summary = json.loads((kfold / "summary.json").read_text())
     assert summary["complete"] is True
     assert [fold["heldout"] for fold in summary["folds"]] == ["a.raw", "b.raw"]
     assert all(fold["test"]["count"] == 9 for fold in summary["folds"])
     assert all((kfold / f"fold_{i}" / "training_metrics.png").is_file() for i in (1, 2))
+    for i in (1, 2):
+        config = json.loads((kfold / f"fold_{i}" / "config.json").read_text())
+        history = json.loads((kfold / f"fold_{i}" / "history.json").read_text())
+        assert config["variance_weight"] == .5
+        assert history[0]["train"]["batch_variance_penalty"] >= 0
 
     for path in manifests:
         manifest = json.loads(path.read_text())

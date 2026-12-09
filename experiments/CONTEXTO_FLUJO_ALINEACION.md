@@ -177,3 +177,17 @@ Test en `055408` con el mejor checkpoint (época 1): `r = +0.712`, RMSE 0.439 (b
   `next_learning_rate`; test no interviene.
 - La corrida activa no incorpora este cambio. Para reiniciar sin sobrescribir
   resultados, usar `experiments/runs/flujo_frames_aligned_fix_kfold_mix8_scheduler`.
+
+### 7.10 Resultados K-fold M0 (servidor, mix8 + scheduler) y M2
+- M0 (ventana de un período, MSE), validación en la mejor época, leído de las
+  gráficas: RMSE 0.345 / 0.355 / 0.374 / 0.348 y r 0.74 / 0.76 / 0.69 / 0.75.
+  El cociente var(pred)/var(etiqueta) coincide con r² en los cuatro folds
+  (0.53, 0.59, 0.47, 0.56): es compatible con suavizado por MSE, pero no
+  demuestra que el predictor sea óptimo ni que falte información.
+- `--variance-weight` (M1) añadido a `train_flux_frames.py` y `kfold_flux_frames.py`.
+- M2: `scripts/train_flux_stream.py` (GRU con estado persistente dentro de cada
+  bloque y tramo alineado, lee `data/fluxaligned_fix` sin shards, métrica de centelleo por
+  bloque y spot, `best.pt` por error de centelleo y `best_mse.pt` por MSE).
+  La penalización de varianza es temporal por spot/tramo. El piloto anterior
+  agotó la GPU de 4 GB y no produjo métricas de épocas; sus resultados no
+  validan esta versión. Pruebas en `tests/test_flux_stream.py`.

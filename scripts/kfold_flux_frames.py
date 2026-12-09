@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import math
 import subprocess
 import sys
 from pathlib import Path
@@ -22,9 +23,13 @@ def main():
                         help="Límite por bloque y variante; 0 usa todas las muestras.")
     parser.add_argument("--seed", type=int, default=12345)
     parser.add_argument("--num-workers", type=int, default=0)
+    parser.add_argument("--variance-weight", type=float, default=0.,
+                        help="Peso de la penalización de varianza por batch; 0 la desactiva.")
     args = parser.parse_args()
     if (args.epochs < 1 or args.batch_size < 1 or args.samples_per_block < 0
-            or args.num_workers < 0 or (args.manifests and args.num_workers)):
+            or args.num_workers < 0 or (args.manifests and args.num_workers)
+            or not math.isfinite(args.variance_weight) or args.variance_weight < 0
+            or (args.variance_weight > 0 and args.batch_size < 2)):
         parser.error("Parámetros de entrenamiento inválidos.")
     if args.out_root.exists() and any(args.out_root.iterdir()):
         parser.error("El directorio de salida debe estar vacío.")
@@ -55,7 +60,8 @@ def main():
              "--heldout", recording, "--out-root", str(out), "--epochs", str(args.epochs),
              "--batch-size", str(args.batch_size), "--samples-per-block",
              str(args.samples_per_block), "--seed", str(args.seed),
-             "--num-workers", str(args.num_workers)], check=True)
+             "--num-workers", str(args.num_workers),
+             "--variance-weight", str(args.variance_weight)], check=True)
         result = json.loads((out / "test.json").read_text())
         summaries.append(result)
         (args.out_root / "summary.json").write_text(json.dumps(

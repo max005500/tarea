@@ -175,7 +175,8 @@ def plot_history(history, output):
                             linestyle="--", label=f"Baseline {label.lower()}")
             axes[1, 1].plot(epochs, [m["target_variance"] for m in metrics],
                             linestyle="--", label=f"Etiqueta {label.lower()}")
-        best = min(range(len(history)), key=lambda i: history[i]["valid"]["mse"])
+        best = min(range(len(history)),
+                   key=lambda i: history[i].get("selection_score", history[i]["valid"]["mse"]))
         axes[0, 0].scatter(epochs[best], history[best]["valid"]["rmse"],
                            color="tab:red", zorder=3,
                            label=f"Mejor validación: época {epochs[best]}")
@@ -195,10 +196,20 @@ def plot_history(history, output):
         plt.close(fig)
 
 
-def run_epoch(model, loader, device, optimizer=None, baseline=0., description=""):
+def training_loss(predictions, labels, variance_weight):
+    mse = (predictions - labels).square().mean()
+    if variance_weight == 0:
+        return mse, mse.new_zeros(())
+    variance_penalty = (predictions.var(correction=0) - labels.var(correction=0)).square()
+    return mse + variance_weight * variance_penalty, variance_penalty
+
+
+def run_epoch(model, loader, device, optimizer=None, baseline=0., description="",
+              variance_weight=0.):
     model.train(optimizer is not None)
     count = empty_count = 0
     metric_sums = torch.zeros(8, dtype=torch.float64, device=device)
+    penalty_sum = torch.zeros((), dtype=torch.float64, device=device)
     with torch.set_grad_enabled(optimizer is not None):
         batches = (loader.dataset.batch_count(loader.num_workers, loader.batch_size)
                    if isinstance(loader.dataset, FluxShards) else len(loader))
@@ -207,8 +218,8 @@ def run_epoch(model, loader, device, optimizer=None, baseline=0., description=""
             labels = labels.to(device, non_blocking=device.type == "cuda")
             predictions = model(events.to(device, non_blocking=device.type == "cuda"),
                                 lengths).squeeze(-1)
-            error = predictions - labels
-            loss = error.square().mean()
+            loss, penalty = training_loss(predictions, labels,
+                                          variance_weight if optimizer is not None else 0.)
             if not torch.isfinite(loss):
                 raise ValueError("Pérdida no finita.")
             if optimizer is not None:
@@ -219,6 +230,8 @@ def run_epoch(model, loader, device, optimizer=None, baseline=0., description=""
             y, p = labels.detach().double(), predictions.detach().double()
             count += len(labels)
             empty_count += int(empty.sum())
+            if optimizer is not None and variance_weight:
+                penalty_sum += penalty.detach().double() * len(labels)
             metric_sums += torch.stack((
                 y.sum(), y.square().sum(), p.sum(), p.square().sum(),
                 (y * p).sum(), (y - p).square().sum(), (y - p).abs().sum(),
@@ -233,11 +246,14 @@ def run_epoch(model, loader, device, optimizer=None, baseline=0., description=""
     p_var = max(pred_sq / count - p_mean ** 2, 0.)
     corr = ((cross / count - y_mean * p_mean) / math.sqrt(y_var * p_var)
             if y_var > 0 and p_var > 0 else None)
-    return {"count": count, "empty_event_windows": empty_count, "mse": sq / count,
-            "rmse": math.sqrt(sq / count), "mae": absolute / count,
-            "bias": p_mean - y_mean, "target_mean": y_mean, "prediction_mean": p_mean,
-            "target_variance": y_var, "prediction_variance": p_var, "correlation": corr,
-            "baseline_rmse": math.sqrt(base_sq / count)}
+    result = {"count": count, "empty_event_windows": empty_count, "mse": sq / count,
+              "rmse": math.sqrt(sq / count), "mae": absolute / count,
+              "bias": p_mean - y_mean, "target_mean": y_mean, "prediction_mean": p_mean,
+              "target_variance": y_var, "prediction_variance": p_var, "correlation": corr,
+              "baseline_rmse": math.sqrt(base_sq / count)}
+    if optimizer is not None and variance_weight:
+        result["batch_variance_penalty"] = penalty_sum.item() / count
+    return result
 
 
 def main():
@@ -254,9 +270,13 @@ def main():
     parser.add_argument("--seed", type=int, default=12345)
     parser.add_argument("--num-workers", type=int, default=0,
                         help="Workers de lectura; solo para shards.")
+    parser.add_argument("--variance-weight", type=float, default=0.,
+                        help="Peso de la penalización de varianza por batch; 0 la desactiva.")
     args = parser.parse_args()
     if (args.epochs < 1 or args.batch_size < 1 or args.samples_per_block < 0
-            or args.num_workers < 0 or (args.manifests and args.num_workers)):
+            or args.num_workers < 0 or (args.manifests and args.num_workers)
+            or not math.isfinite(args.variance_weight) or args.variance_weight < 0
+            or (args.variance_weight > 0 and args.batch_size < 2)):
         parser.error("Parámetros de entrenamiento inválidos.")
     if args.out_root.exists() and any(args.out_root.iterdir()):
         parser.error("El directorio de salida debe estar vacío.")
@@ -302,7 +322,12 @@ def main():
               "seed": args.seed, "batch_size": args.batch_size, "num_workers": args.num_workers,
               "hidden_size": 32, "num_layers": 2,
               "learning_rate": .001,
-              "scheduler": {"name": "ReduceLROnPlateau", "metric": "valid_mse",
+              "variance_weight": args.variance_weight,
+              "selection_metric": ("valid_mse_plus_global_variance_penalty"
+                                   if args.variance_weight else "valid_mse"),
+              "scheduler": {"name": "ReduceLROnPlateau",
+                            "metric": ("valid_mse_plus_global_variance_penalty"
+                                       if args.variance_weight else "valid_mse"),
                             **scheduler_config},
               "split_policy": "test: grabación reservada, solo original; valid: bloques valid "
                               "de otras grabaciones; train: resto de bloques y variantes.",
@@ -316,21 +341,27 @@ def main():
     for epoch in range(1, args.epochs + 1):
         learning_rate = optimizer.param_groups[0]["lr"]
         train = run_epoch(model, loaders["train"], device, optimizer,
-                          description=f"Época {epoch}/{args.epochs} train")
+                          description=f"Época {epoch}/{args.epochs} train",
+                          variance_weight=args.variance_weight)
         valid = run_epoch(model, loaders["valid"], device, baseline=train["target_mean"],
                           description=f"Época {epoch}/{args.epochs} valid")
-        scheduler.step(valid["mse"])
+        score = valid["mse"]
+        if args.variance_weight:
+            score += args.variance_weight * (valid["prediction_variance"]
+                                             - valid["target_variance"]) ** 2
+        scheduler.step(score)
         next_learning_rate = optimizer.param_groups[0]["lr"]
         history.append({"epoch": epoch, "train": train, "valid": valid,
-                        "learning_rate": learning_rate, "next_learning_rate": next_learning_rate})
+                        "learning_rate": learning_rate, "next_learning_rate": next_learning_rate,
+                        "selection_score": score})
         (args.out_root / "history.json").write_text(json.dumps(history, indent=2, allow_nan=False))
-        if valid["mse"] < best:
-            best = valid["mse"]
+        if score < best:
+            best = score
             torch.save({"config": config, "epoch": epoch, "model": model.state_dict(),
                         "train_target_mean": train["target_mean"]}, args.out_root / "best.pt")
         plot_history(history, args.out_root / "training_metrics.png")
         print(f"Época {epoch}/{args.epochs}: train MSE={train['mse']:.6g}, "
-              f"valid MSE={valid['mse']:.6g}, mejor={best:.6g}, "
+              f"valid MSE={valid['mse']:.6g}, criterio={score:.6g}, mejor={best:.6g}, "
               f"lr={learning_rate:.6g}, siguiente lr={next_learning_rate:.6g}", flush=True)
     checkpoint = torch.load(args.out_root / "best.pt", map_location=device, weights_only=True)
     model.load_state_dict(checkpoint["model"])

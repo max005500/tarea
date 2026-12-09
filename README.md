@@ -231,6 +231,22 @@ Por defecto utiliza todas las muestras utilizables; para
 un piloto corto puede indicar `--samples-per-block 256`. La ejecución completa
 puede tardar mucho y no admite reanudación automática.
 
+Para experimentar con mayor varianza de predicción, añada `--variance-weight 0.5`
+al comando de entrenamiento o K-fold. Con peso λ, la pérdida por batch es
+`MSE + λ × (var(predicción) - var(etiqueta))²`, usando varianza poblacional.
+Se aplica solo en train; un batch de una muestra no aporta penalización.
+En validación, el scheduler y el mejor checkpoint usan
+`MSE_valid + λ × (var_pred_valid - var_target_valid)²`, con varianzas del
+split completo. `history.json` guarda `selection_score` y, en train,
+`batch_variance_penalty`; las métricas MSE y RMSE siguen siendo sin penalizar.
+La gráfica marca el checkpoint elegido con ese criterio. Por defecto λ=0
+conserva el entrenamiento y selección anteriores.
+
+Esta penalización aproxima la varianza global, no garantiza recuperar picos ni
+la evolución temporal y puede aumentar el error o amplificar ruido. El peso 0.5
+es un punto de partida experimental, no un valor calibrado; compare con λ=0
+usando los mismos folds y examine RMSE, correlación y varianza.
+
 ```bash
 python scripts/kfold_flux_frames.py \
   --manifests data/flujo/*/manifest.json \
@@ -341,6 +357,65 @@ OMP_NUM_THREADS=1 python scripts/kfold_flux_frames.py \
 Los shards binarios para Burn deben regenerarse a partir de los shards
 corregidos con `scripts/prepare_flux_burn_shards.py`; los creados antes de
 la corrección conservan el desfase.
+
+#### GRU con memoria persistente (M2)
+
+`scripts/train_flux_stream.py` lee directamente los `.npz` corregidos
+(`data/fluxaligned_fix`), sin shards. La misma GRU de dos capas y 32 unidades
+recorre el flujo continuo de eventos de cada spot dentro de un bloque y su
+estado se lee en cada frame, de modo que la predicción dispone de todos los
+eventos anteriores del tramo y no solo de un período. El estado se reinicia al
+principio de cada bloque, tras un tramo sin sincronía o sin cobertura completa,
+y al cambiar `frames_perdidos_previos`. En esos límites el primer Δt se pone a
+cero y se descartan los eventos del tramo sin sincronía o cobertura. Los frames
+no utilizables por calidad de etiqueta no entran en la pérdida, pero sus eventos
+sí alimentan el estado si el intervalo está sincronizado y completo.
+
+Se entrena por tramos de `--chunk-frames` frames (retropropagación truncada),
+propagando el estado entre tramos. Cada batch reúne `--blocks-per-batch`
+bloques y cada spot es una fila. `--variance-weight λ` añade
+`λ × (var(predicción) - var(etiqueta))²`, calculado temporalmente para cada
+spot en el tramo y promediado entre spots con al menos dos frames utilizables.
+No equivale a penalizar la varianza del bloque completo, y tramos cortos pueden
+tener estimaciones ruidosas. Los valores por defecto son un bloque y ocho frames
+por tramo para limitar memoria; se pueden aumentar según la GPU. Sin `--heldout` ejecuta
+K-fold por grabación con la política de splits anterior:
+
+```bash
+OMP_NUM_THREADS=1 python scripts/train_flux_stream.py \
+  --manifests data/fluxaligned_fix/*/manifest.json \
+  --out-root experiments/runs/flujo_stream_kfold_var05 \
+  --epochs 40 --variance-weight 0.5
+```
+
+Además de RMSE, correlación, sesgo, R² y ratio de varianzas, cada época mide
+el **centelleo**: la varianza de `mati_normal` sobre los frames utilizables
+de cada bloque y spot, comparada con la varianza de las predicciones en esos
+frames (`scintillation` en `history.json` y `test.json`; se omiten pares
+bloque-spot con menos de `--min-scintillation-frames` o varianza objetivo
+≤ 1e-8). Se reportan RMSE, sesgo, R², correlación y error relativo sobre
+los pares retenidos. El error relativo medio puede estar dominado por varianzas
+objetivo pequeñas. `best.pt` es la época con menor
+error relativo medio de centelleo en validación y `best_mse.pt` la de menor
+MSE; `test.json` evalúa ambas (`test` y `test_best_mse`). El scheduler usa
+el mismo error de centelleo que `best.pt`. La gráfica marca ese checkpoint
+en la curva de RMSE, no necesariamente el mínimo RMSE.
+
+Un centelleo correcto no implica una serie temporal correcta: una predicción
+con la varianza adecuada pero poco correlacionada también lo cumple; revise
+siempre correlación y R². La penalización puede alterar la escala o la forma
+de la salida y no garantiza recuperar picos. Las métricas train mezclan
+predicciones calculadas mientras cambian los pesos; validación y test usan
+pesos fijos. `spectrum` informa en validación y test el error L1 integrado de
+densidades espectrales de Welch (ventana Hann de 256 frames, 50 % de solape),
+dividido por la potencia objetivo total de los tramos incluidos. Solo incluye
+tramos contiguos utilizables de al menos 256 frames, sin interpolar huecos;
+se excluyen tramos de potencia objetivo ≤ 1e-8. Es una comparación agregada,
+no una garantía de reconstrucción por banda. La normalización de etiquetas
+usa la media del bloque completo y la alineación se ajustó con etiquetas,
+incluidas grabaciones de test: esto no demuestra inferencia causal ni test
+plenamente independiente. Compare con `--variance-weight 0` y con M0 en los
+mismos folds.
 
 #### Entrenamiento K-fold con Rust y Burn
 
