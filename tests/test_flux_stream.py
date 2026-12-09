@@ -73,7 +73,7 @@ def test_state_persists_across_chunks_and_resets_per_block(tmp_path):
         _, hidden = model.gru(events[None])
         assert model.head(hidden[-1]).item() == pytest.approx(whole[0, 20].item(), abs=1e-5)
     chunk = make_chunks(blocks, 16)[1]
-    assert chunk["labels"].shape == (2 * ROIS, 16) and not chunk["labels"].isnan().any()
+    assert chunk["labels"].shape == (2 * ROIS, 16) and not np.isnan(chunk["labels"]).any()
     assert not make_chunks(blocks, 16)[0]["usable"][:, 0].any()
 
 
@@ -120,8 +120,8 @@ def test_reset_on_incomplete_interval_and_jump(tmp_path):
     assert [int(chunk["reset"].sum()) for chunk in chunks] == [ROIS, 0, ROIS, ROIS]
     for chunk in (chunks[2], chunks[3]):
         events, lengths = chunk["events"], chunk["lengths"]
-        offsets = torch.cat((torch.tensor([0]), lengths.cumsum(0)[:-1]))
-        assert torch.all(events[offsets[lengths > 0], 3] == 0)
+        offsets = np.concatenate(([0], lengths.cumsum()[:-1]))
+        assert np.all(events[offsets[lengths > 0], 3] == 0)
 
 
 def test_variance_loss_is_per_spot_and_ignores_singletons():
@@ -163,6 +163,27 @@ def test_spectrum_uses_only_contiguous_valid_segments():
     mask[:] = True
     reset[:, 300] = True
     assert spectral_sums(target, target, mask, reset, 447.07)[2] == 2
+
+
+def test_workers_do_not_exhaust_file_descriptors(tmp_path):
+    pytest.importorskip("resource")
+    path = tmp_path / "block.npz"
+    write_block(path, 17)
+    code = """
+import functools, resource, sys
+from pathlib import Path
+from torch.utils.data import DataLoader
+from train_flux_stream import Blocks, make_chunks
+soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+resource.setrlimit(resource.RLIMIT_NOFILE, (128 if soft == -1 else min(soft, 128), hard))
+sources = [(Path(sys.argv[1]), "train", "a.raw", "original")] * 4
+loader = DataLoader(Blocks(sources, "train", 2237), batch_size=1, num_workers=2,
+                    collate_fn=functools.partial(make_chunks, chunk_frames=1))
+assert sum(len(chunks) for chunks in loader) == 160
+"""
+    subprocess.run([sys.executable, "-c", code, str(path)],
+                   env=dict(os.environ, PYTHONPATH=str(ROOT / "scripts"), OMP_NUM_THREADS="1"),
+                   check=True, capture_output=True, text=True, timeout=45)
 
 
 def test_stream_kfold_reports_scintillation(tmp_path):

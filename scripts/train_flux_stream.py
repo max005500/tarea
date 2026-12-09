@@ -136,12 +136,10 @@ def make_chunks(blocks, chunk_frames):
                 for a, b in zip(start, end[first + n - 1]):
                     parts.append(block["events"][a:b])
             row += count
-        chunks.append({"events": torch.from_numpy(np.concatenate(parts) if parts
-                                                   else np.empty((0, 4), dtype=np.float32)),
-                       "lengths": torch.from_numpy(lengths),
-                       "reset": torch.from_numpy(reset),
-                       "readout": torch.from_numpy(readout),
-                       "labels": torch.from_numpy(labels), "usable": torch.from_numpy(usable)})
+        chunks.append({"events": np.concatenate(parts) if parts
+                       else np.empty((0, 4), dtype=np.float32),
+                       "lengths": lengths, "reset": reset, "readout": readout,
+                       "labels": labels, "usable": usable})
     return chunks
 
 
@@ -149,7 +147,7 @@ def stream(model, chunks, device):
     """Recorre los tramos de un grupo propagando el estado, sin gradiente entre tramos."""
     state = model.initial_state(len(chunks[0]["lengths"]), device)
     for chunk in chunks:
-        chunk = {key: value.to(device, non_blocking=device.type == "cuda")
+        chunk = {key: torch.as_tensor(value, device=device)
                  for key, value in chunk.items()}
         state = state.masked_fill(chunk["reset"][None, :, None], 0.)
         predictions, state = model(chunk["events"], chunk["lengths"], chunk["readout"], state)
@@ -230,7 +228,7 @@ def run_epoch(model, loader, device, optimizer=None, baseline=0., description=""
             if spectral:
                 p, y, mask = (torch.cat(items, dim=1).cpu().numpy() for items in zip(*spectral))
                 resets = np.concatenate([
-                    np.column_stack((chunk["reset"].numpy(),
+                    np.column_stack((chunk["reset"],
                                      np.zeros((len(chunk["reset"]), chunk["readout"].shape[1] - 1),
                                               dtype=bool))) for chunk in chunks], axis=1)
                 err, power, segments = spectral_sums(p, y, mask, resets, fps)
